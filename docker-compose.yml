@@ -1,0 +1,38 @@
+# Audio Worker - 獨立部署
+# 硬體需求: RTX 5060 Ti 8GB VRAM
+# 放置位置: 擁有 RTX 5060 Ti 的電腦
+
+services:
+  worker-audio:
+    build:
+      context: .
+    container_name: anime-worker-audio
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      API_BASE_URL: ${API_BASE_URL}
+      WORKER_ID: ${WORKER_ID:-audio-01}
+      WORKER_TYPE: audio
+      WORKER_HOSTNAME: ${WORKER_HOSTNAME:-audio-worker}
+      S3_ENDPOINT: ${S3_ENDPOINT}
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY}
+      S3_SECRET_KEY: ${S3_SECRET_KEY}
+      S3_BUCKET: ${S3_BUCKET:-assets}
+      F5_TTS_MODEL_PATH: ${F5_TTS_MODEL_PATH:-/models/f5-tts/f5-tts-base.pth}
+      WHISPER_MODEL_PATH: ${WHISPER_MODEL_PATH:-/models/whisper/medium.pt}
+      MUSICGEN_MODEL_PATH: ${MUSICGEN_MODEL_PATH:-/models/musicgen/musicgen-large.pth}
+      SAMPLE_RATE: ${SAMPLE_RATE:-44100}
+      AUDIO_BITRATE: ${AUDIO_BITRATE:-192k}
+      MAX_AUDIO_LENGTH: ${MAX_AUDIO_LENGTH:-180}
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    volumes:
+      - ./models/f5-tts:/models/f5-tts
+      - ./models/whisper:/models/whisper
+      - ./models/musicgen:/models/musicgen
+      - ./temp:/tmp
