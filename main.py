@@ -35,7 +35,7 @@ S3_BUCKET = os.getenv("S3_BUCKET", "assets")
 F5_TTS_API_URL = os.getenv("F5_TTS_API_URL", "http://localhost:8081")
 WHISPER_API_URL = os.getenv("WHISPER_API_URL", "http://localhost:8082")
 BGM_API_URL = os.getenv("BGM_API_URL", "http://localhost:8083")
-F5_TTS_MODEL_PATH = os.getenv("F5_TTS_MODEL_PATH", "/models/f5-tts/base")
+F5_TTS_MODEL_PATH = os.getenv("F5_TTS_MODEL_PATH", "/models/f5-tts/model_1250000.safetensors")
 WHISPER_MODEL_SIZE = os.getenv("WHISPER_MODEL_SIZE", "medium")
 
 # 音訊參數
