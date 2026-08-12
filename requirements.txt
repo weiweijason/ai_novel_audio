@@ -1,5 +1,5 @@
 # Audio Worker 依賴
-# F5-TTS / Whisper 音訊生成
+# F5-TTS / Whisper / MusicGen 音訊生成
 
 # 核心依賴
 requests>=2.31.0
@@ -12,17 +12,19 @@ pydub>=0.25.1
 librosa>=0.10.1
 soundfile>=0.12.1
 scipy>=1.11.0
+numpy>=1.24.0
 
-# F5-TTS (語音合成)
-# 注意: f5-tts 可能需要從 GitHub 安裝
-# git+https://github.com/SWivid/F5-TTS.git
-
-# Whisper (語音辨識)
+# Whisper (語音辨識) - 本地運行
 openai-whisper>=20231117
 
-# 背景音樂生成 (可選)
-# transformers>=4.35.0
-# accelerate>=0.25.0
+# F5-TTS (語音合成) - 本地運行
+# 從 GitHub 安裝最新版本
+f5-tts @ git+https://github.com/SWivid/F5-TTS.git@main
+
+# MusicGen (背景音樂生成) - 本地運行
+transformers>=4.35.0
+accelerate>=0.25.0
+soundfile>=0.12.1
 
 # 通用工具
-numpy>=1.24.0
+tqdm>=4.66.0

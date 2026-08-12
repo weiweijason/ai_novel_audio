@@ -1,6 +1,7 @@
 # Audio Worker - 獨立部署
 # 硬體需求: RTX 5060 Ti 8GB VRAM
 # 放置位置: 擁有 RTX 5060 Ti 的電腦
+# 架構: 本地模型推理（不需要外部 API 服務）
 
 services:
   worker-audio:
@@ -10,20 +11,32 @@ services:
     restart: unless-stopped
     network_mode: host
     environment:
+      # API 連線設定
       API_BASE_URL: ${API_BASE_URL}
+      
+      # Worker 設定
       WORKER_ID: ${WORKER_ID:-audio-01}
       WORKER_TYPE: audio
       WORKER_HOSTNAME: ${WORKER_HOSTNAME:-audio-worker}
+      
+      # MinIO 連線設定
       S3_ENDPOINT: ${S3_ENDPOINT}
       S3_ACCESS_KEY: ${S3_ACCESS_KEY}
       S3_SECRET_KEY: ${S3_SECRET_KEY}
       S3_BUCKET: ${S3_BUCKET:-assets}
-      F5_TTS_MODEL_PATH: ${F5_TTS_MODEL_PATH:-/models/f5-tts/f5-tts-base.pth}
-      WHISPER_MODEL_PATH: ${WHISPER_MODEL_PATH:-/models/whisper/medium.pt}
-      MUSICGEN_MODEL_PATH: ${MUSICGEN_MODEL_PATH:-/models/musicgen/musicgen-large.pth}
+      
+      # 本地模型路徑
+      F5_TTS_MODEL_PATH: ${F5_TTS_MODEL_PATH:-/models/f5-tts/model_1250000.safetensors}
+      WHISPER_MODEL_SIZE: ${WHISPER_MODEL_SIZE:-medium}
+      MUSICGEN_MODEL_PATH: ${MUSICGEN_MODEL_PATH:-/models/musicgen}
+      
+      # 音訊參數
       SAMPLE_RATE: ${SAMPLE_RATE:-44100}
-      AUDIO_BITRATE: ${AUDIO_BITRATE:-192k}
-      MAX_AUDIO_LENGTH: ${MAX_AUDIO_LENGTH:-180}
+      AUDIO_FORMAT: ${AUDIO_FORMAT:-wav}
+      VOICE_CLONE_ENABLED: ${VOICE_CLONE_ENABLED:-true}
+      
+      # 輪詢間隔 (秒)
+      POLL_INTERVAL_SECONDS: ${POLL_INTERVAL_SECONDS:-5}
     deploy:
       resources:
         reservations:

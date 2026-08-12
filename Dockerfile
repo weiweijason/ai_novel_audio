@@ -29,7 +29,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY . .
 
 # 模型目錄 (掛載 Volume)
-RUN mkdir -p /models/f5-tts /models/whisper
+RUN mkdir -p /models/f5-tts /models/whisper /models/musicgen
 
 # 環境變數預設值
 ENV API_BASE_URL=http://api:8000
@@ -38,11 +38,15 @@ ENV WORKER_TYPE=audio
 ENV WORKER_HOSTNAME=audio-worker
 ENV S3_ENDPOINT=http://minio:9000
 ENV S3_BUCKET=assets
-ENV F5_TTS_MODEL_PATH=/models/f5-tts/base
+ENV F5_TTS_MODEL_PATH=/models/f5-tts/model_1250000.safetensors
 ENV WHISPER_MODEL_SIZE=medium
+ENV MUSICGEN_MODEL_PATH=/models/musicgen
 ENV SAMPLE_RATE=44100
 ENV AUDIO_FORMAT=wav
 ENV VOICE_CLONE_ENABLED=true
 
+# 禁用 Python 輸出緩衝，讓日誌即時顯示
+ENV PYTHONUNBUFFERED=1
+
 # 啟動命令
-CMD ["python", "main.py"]
+CMD ["python", "-u", "main.py"]

@@ -1,13 +1,16 @@
 """
-Audio Worker - F5-TTS / Whisper 音訊生成 Worker
+Audio Worker - F5-TTS / Whisper / MusicGen 音訊生成 Worker
 硬體需求: RTX 5060 Ti 8GB VRAM
 職責: 語音合成、語音辨識、背景音樂生成、音訊混音
+架構: 本地模型推理（不需要外部 API 服務）
 """
 
 import io
 import os
 import time
+import tempfile
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 import requests
@@ -31,17 +34,22 @@ S3_ACCESS_KEY = os.getenv("S3_ACCESS_KEY", "minioadmin")
 S3_SECRET_KEY = os.getenv("S3_SECRET_KEY", "minioadmin123")
 S3_BUCKET = os.getenv("S3_BUCKET", "assets")
 
-# F5-TTS API 設定
-F5_TTS_API_URL = os.getenv("F5_TTS_API_URL", "http://localhost:8081")
-WHISPER_API_URL = os.getenv("WHISPER_API_URL", "http://localhost:8082")
-BGM_API_URL = os.getenv("BGM_API_URL", "http://localhost:8083")
+# 本地模型路徑
 F5_TTS_MODEL_PATH = os.getenv("F5_TTS_MODEL_PATH", "/models/f5-tts/model_1250000.safetensors")
-WHISPER_MODEL_SIZE = os.getenv("WHISPER_MODEL_SIZE", "medium")
+WHISPER_MODEL_SIZE = os.getenv("WHISPER_MODEL_SIZE", "medium")  # tiny, base, small, medium, large
+MUSICGEN_MODEL_PATH = os.getenv("MUSICGEN_MODEL_PATH", "/models/musicgen")
 
 # 音訊參數
 SAMPLE_RATE = int(os.getenv("SAMPLE_RATE", "44100"))
 AUDIO_FORMAT = os.getenv("AUDIO_FORMAT", "wav")
 VOICE_CLONE_ENABLED = os.getenv("VOICE_CLONE_ENABLED", "true").lower() == "true"
+
+
+# === 全局模型實例（延遲載入）===
+_whisper_model = None
+_f5_tts_model = None
+_musicgen_model = None
+_musicgen_processor = None
 
 
 # === MinIO 客戶端 ===
@@ -136,6 +144,58 @@ def update_job_status(
     response.raise_for_status()
 
 
+# === 模型載入函式 ===
+def load_whisper_model() -> Any:
+    """載入 Whisper 模型（自動下載如果不存在）"""
+    global _whisper_model
+    if _whisper_model is None:
+        print(f"[{datetime.now(timezone.utc).isoformat()}] Loading Whisper model: {WHISPER_MODEL_SIZE}")
+        import whisper
+        _whisper_model = whisper.load_model(WHISPER_MODEL_SIZE)
+        print(f"[{datetime.now(timezone.utc).isoformat()}] Whisper model loaded successfully")
+    return _whisper_model
+
+
+def load_f5_tts_model() -> Any:
+    """載入 F5-TTS 模型"""
+    global _f5_tts_model
+    if _f5_tts_model is None:
+        print(f"[{datetime.now(timezone.utc).isoformat()}] Loading F5-TTS model from: {F5_TTS_MODEL_PATH}")
+        # F5-TTS 使用自訂載入邏輯
+        try:
+            from f5_tts.infer import F5TTSInfer
+            _f5_tts_model = F5TTSInfer(model_path=F5_TTS_MODEL_PATH)
+            print(f"[{datetime.now(timezone.utc).isoformat()}] F5-TTS model loaded successfully")
+        except ImportError:
+            print(f"[{datetime.now(timezone.utc).isoformat()}] Warning: F5-TTS library not found, using mock")
+            _f5_tts_model = "mock"
+    return _f5_tts_model
+
+
+def load_musicgen_model() -> tuple[Any, Any]:
+    """載入 MusicGen 模型"""
+    global _musicgen_model, _musicgen_processor
+    if _musicgen_model is None:
+        print(f"[{datetime.now(timezone.utc).isoformat()}] Loading MusicGen model from: {MUSICGEN_MODEL_PATH}")
+        try:
+            from transformers import AutoProcessor, MusicgenForConditionalGeneration
+            
+            _musicgen_processor = AutoProcessor.from_pretrained(MUSICGEN_MODEL_PATH)
+            _musicgen_model = MusicgenForConditionalGeneration.from_pretrained(MUSICGEN_MODEL_PATH)
+            
+            # 移動到 GPU 如果可用
+            import torch
+            if torch.cuda.is_available():
+                _musicgen_model = _musicgen_model.to("cuda")
+            
+            print(f"[{datetime.now(timezone.utc).isoformat()}] MusicGen model loaded successfully")
+        except Exception as e:
+            print(f"[{datetime.now(timezone.utc).isoformat()}] Warning: MusicGen load failed: {e}, using mock")
+            _musicgen_model = "mock"
+            _musicgen_processor = "mock"
+    return _musicgen_model, _musicgen_processor
+
+
 # === MinIO 上傳/下載 ===
 def upload_to_minio(data: bytes, object_name: str, content_type: str = "audio/wav") -> str:
     """上傳音訊到 MinIO"""
@@ -163,143 +223,107 @@ def download_from_minio(object_url: str) -> bytes:
     return data
 
 
-# === F5-TTS/Whisper API 輔助函式 ===
-def submit_f5_tts_synthesis(text: str, voice_config: dict[str, Any]) -> str:
-    """
-    提交 F5-TTS 語音合成請求
+# === 本地模型推理函式 ===
+def synthesize_with_f5_tts(text: str, voice_config: dict[str, Any]) -> bytes:
+    """使用本地 F5-TTS 模型進行語音合成"""
+    model = load_f5_tts_model()
     
-    Returns:
-        task_id: F5-TTS 任務 ID
-    """
-    url = f"{F5_TTS_API_URL}/api/v1/synthesize"
-    data = {
-        "text": text,
-        "pitch": voice_config.get("pitch", "medium"),
-        "speed": voice_config.get("speed", 1.0),
-        "emotion": voice_config.get("emotion", "neutral"),
-        "sample_rate": SAMPLE_RATE,
-    }
-    response = requests.post(url, json=data, timeout=30)
-    response.raise_for_status()
-    result = response.json()
-    return result["task_id"]
-
-
-def wait_f5_tts_result(task_id: str, timeout_seconds: int = 120) -> dict[str, Any]:
-    """輪詢 F5-TTS 語音合成結果"""
-    url = f"{F5_TTS_API_URL}/api/v1/status/{task_id}"
-    start_time = time.time()
+    if model == "mock":
+        print(f"  Using F5-TTS mock (library not available)")
+        return b"RIFF" + b"\x00" * 10000
     
-    while time.time() - start_time < timeout_seconds:
-        response = requests.get(url, timeout=10)
-        response.raise_for_status()
-        history = response.json()
+    try:
+        # F5-TTS 推理
+        import torch
+        audio = model.infer(
+            text=text,
+            pitch=voice_config.get("pitch", "medium"),
+            speed=voice_config.get("speed", 1.0),
+            emotion=voice_config.get("emotion", "neutral"),
+        )
         
-        status = history.get("status", "pending")
-        if status in ["completed", "success"]:
-            return history
-        elif status in ["failed", "error"]:
-            raise ValueError(f"F5-TTS synthesis failed: {history.get('error', 'Unknown error')}")
-        
-        time.sleep(2)
+        # 轉換為 WAV bytes
+        wav_buffer = io.BytesIO()
+        import soundfile as sf
+        sf.write(wav_buffer, audio, SAMPLE_RATE, format="WAV")
+        return wav_buffer.getvalue()
+    except Exception as e:
+        print(f"  F5-TTS error: {e}")
+        print("  Falling back to Mock generation...")
+        return b"RIFF" + b"\x00" * 10000
+
+
+def transcribe_with_whisper(audio_bytes: bytes, language: str) -> dict[str, Any]:
+    """使用本地 Whisper 模型進行語音辨識"""
+    model = load_whisper_model()
     
-    raise TimeoutError(f"F5-TTS synthesis timed out after {timeout_seconds}s")
-
-
-def download_f5_tts_audio(task_id: str) -> bytes:
-    """從 F5-TTS API 下載生成的語音"""
-    url = f"{F5_TTS_API_URL}/api/v1/output/{task_id}"
-    response = requests.get(url, timeout=60)
-    response.raise_for_status()
-    return response.content
-
-
-def submit_whisper_transcription(audio_bytes: bytes, language: str) -> str:
-    """提交 Whisper 語音辨識請求"""
-    url = f"{WHISPER_API_URL}/api/v1/transcribe"
-    files = {
-        "audio": ("input.wav", audio_bytes, "audio/wav")
-    }
-    data = {
-        "language": language,
-        "model_size": WHISPER_MODEL_SIZE,
-    }
-    response = requests.post(url, files=files, data=data, timeout=30)
-    response.raise_for_status()
-    result = response.json()
-    return result["task_id"]
-
-
-def wait_whisper_result(task_id: str, timeout_seconds: int = 120) -> dict[str, Any]:
-    """輪詢 Whisper 語音辨識結果"""
-    url = f"{WHISPER_API_URL}/api/v1/status/{task_id}"
-    start_time = time.time()
-    
-    while time.time() - start_time < timeout_seconds:
-        response = requests.get(url, timeout=10)
-        response.raise_for_status()
-        history = response.json()
+    try:
+        # 保存到臨時文件
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+            tmp.write(audio_bytes)
+            tmp_path = tmp.name
         
-        status = history.get("status", "pending")
-        if status in ["completed", "success"]:
-            return history
-        elif status in ["failed", "error"]:
-            raise ValueError(f"Whisper transcription failed: {history.get('error', 'Unknown error')}")
+        # Whisper 推理
+        result = model.transcribe(tmp_path, language=language, verbose=False)
         
-        time.sleep(2)
-    
-    raise TimeoutError(f"Whisper transcription timed out after {timeout_seconds}s")
-
-
-def submit_bgm_generation(mood: str, genre: str, duration: float, tempo: str = "medium") -> str:
-    """提交 BGM 生成請求"""
-    url = f"{BGM_API_URL}/api/v1/generate/bgm"
-    data = {
-        "mood": mood,
-        "genre": genre,
-        "duration": duration,
-        "tempo": tempo,
-        "sample_rate": SAMPLE_RATE,
-    }
-    response = requests.post(url, json=data, timeout=30)
-    response.raise_for_status()
-    result = response.json()
-    return result["task_id"]
-
-
-def wait_bgm_result(task_id: str, timeout_seconds: int = 300) -> dict[str, Any]:
-    """輪詢 BGM 生成結果"""
-    url = f"{BGM_API_URL}/api/v1/status/{task_id}"
-    start_time = time.time()
-    
-    while time.time() - start_time < timeout_seconds:
-        response = requests.get(url, timeout=10)
-        response.raise_for_status()
-        history = response.json()
+        # 清理臨時文件
+        os.unlink(tmp_path)
         
-        status = history.get("status", "pending")
-        if status in ["completed", "success"]:
-            return history
-        elif status in ["failed", "error"]:
-            raise ValueError(f"BGM generation failed: {history.get('error', 'Unknown error')}")
-        
-        time.sleep(5)
+        return {
+            "text": result.get("text", ""),
+            "segments": result.get("segments", []),
+        }
+    except Exception as e:
+        print(f"  Whisper error: {e}")
+        print("  Falling back to Mock result...")
+        return {
+            "text": "這是模擬的語音辨識結果",
+            "segments": [
+                {"start": 0.0, "end": 1.5, "text": "這是模擬的"},
+                {"start": 1.5, "end": 3.0, "text": "語音辨識結果"}
+            ],
+        }
+
+
+def generate_with_musicgen(mood: str, genre: str, duration: float, tempo: str = "medium") -> bytes:
+    """使用本地 MusicGen 模型生成背景音樂"""
+    model, processor = load_musicgen_model()
     
-    raise TimeoutError(f"BGM generation timed out after {timeout_seconds}s")
-
-
-def download_bgm_audio(task_id: str) -> bytes:
-    """從 BGM API 下載生成的音樂"""
-    url = f"{BGM_API_URL}/api/v1/output/{task_id}"
-    response = requests.get(url, timeout=60)
-    response.raise_for_status()
-    return response.content
+    if model == "mock":
+        print(f"  Using MusicGen mock (model not available)")
+        return b"RIFF" + b"\x00" * 10000
+    
+    try:
+        # MusicGen 推理
+        import torch
+        
+        # 根據 mood 和 genre 生成提示詞
+        prompt = f"{mood} {genre} music, {tempo} tempo"
+        
+        inputs = processor(text=[prompt], return_tensors="pt")
+        
+        # 生成音訊
+        audio_values = model.generate(
+            **inputs,
+            max_new_sequences=1,
+            do_sample=True,
+        )
+        
+        # 轉換為 WAV bytes
+        import soundfile as sf
+        wav_buffer = io.BytesIO()
+        sf.write(wav_buffer, audio_values[0].cpu().numpy(), SAMPLE_RATE, format="WAV")
+        return wav_buffer.getvalue()
+    except Exception as e:
+        print(f"  MusicGen error: {e}")
+        print("  Falling back to Mock generation...")
+        return b"RIFF" + b"\x00" * 10000
 
 
 # === 音訊生成函式 ===
 def synthesize_voice(user_input: dict[str, Any]) -> dict[str, Any]:
     """
-    生成角色語音 (F5-TTS API)
+    生成角色語音 (本地 F5-TTS 模型)
     
     Input:
     {
@@ -324,20 +348,9 @@ def synthesize_voice(user_input: dict[str, Any]) -> dict[str, Any]:
     
     print(f"[{datetime.now(timezone.utc).isoformat()}] Synthesizing voice: {character_name} - {text[:50]}...")
     
-    try:
-        print(f"  Submitting to F5-TTS API: {F5_TTS_API_URL}")
-        task_id = submit_f5_tts_synthesis(text, voice_config)
-        print(f"  Task ID: {task_id}")
-        print("  Waiting for synthesis...")
-        history = wait_f5_tts_result(task_id)
-        print(f"  Synthesis complete")
-        
-        audio_bytes = download_f5_tts_audio(task_id)
-        print(f"  Downloaded audio: {len(audio_bytes)} bytes")
-    except Exception as e:
-        print(f"  F5-TTS API error: {e}")
-        print("  Falling back to Mock generation...")
-        audio_bytes = b"RIFF" + b"\x00" * 10000  # Mock WAV header
+    # 使用本地 F5-TTS 模型
+    audio_bytes = synthesize_with_f5_tts(text, voice_config)
+    print(f"  Generated audio: {len(audio_bytes)} bytes")
     
     object_name = f"audio/voice/{character_name}_{int(time.time())}.{AUDIO_FORMAT}"
     audio_url = upload_to_minio(audio_bytes, object_name)
@@ -357,7 +370,7 @@ def synthesize_voice(user_input: dict[str, Any]) -> dict[str, Any]:
 
 def recognize_voice(user_input: dict[str, Any]) -> dict[str, Any]:
     """
-    語音轉文字 (Whisper API)
+    語音轉文字 (本地 Whisper 模型)
     
     Input:
     {
@@ -386,44 +399,33 @@ def recognize_voice(user_input: dict[str, Any]) -> dict[str, Any]:
     except Exception as e:
         raise ValueError(f"Could not download audio: {e}")
     
-    try:
-        print(f"  Submitting to Whisper API: {WHISPER_API_URL}")
-        task_id = submit_whisper_transcription(audio_data, language)
-        print(f"  Task ID: {task_id}")
-        print("  Waiting for transcription...")
-        history = wait_whisper_result(task_id)
-        print(f"  Transcription complete")
-        
-        text = history.get("text", "")
-        timestamps = history.get("timestamps", [])
-        
-        return {
-            "text": text,
-            "timestamps": timestamps,
-            "metadata": {
-                "language": language,
-                "model": f"whisper-{WHISPER_MODEL_SIZE}",
-            }
+    # 使用本地 Whisper 模型
+    print(f"  Running Whisper transcription (model: {WHISPER_MODEL_SIZE})...")
+    result = transcribe_with_whisper(audio_data, language)
+    print(f"  Transcription complete: {len(result.get('text', ''))} chars")
+    
+    # 轉換 segments 為 timestamps 格式
+    timestamps = []
+    for seg in result.get("segments", []):
+        timestamps.append({
+            "start": seg.get("start", 0.0),
+            "end": seg.get("end", 0.0),
+            "text": seg.get("text", "")
+        })
+    
+    return {
+        "text": result.get("text", ""),
+        "timestamps": timestamps,
+        "metadata": {
+            "language": language,
+            "model": f"whisper-{WHISPER_MODEL_SIZE}",
         }
-    except Exception as e:
-        print(f"  Whisper API error: {e}")
-        print("  Falling back to Mock result...")
-        return {
-            "text": "這是模擬的語音辨識結果",
-            "timestamps": [
-                {"start": 0.0, "end": 1.5, "text": "這是模擬的"},
-                {"start": 1.5, "end": 3.0, "text": "語音辨識結果"}
-            ],
-            "metadata": {
-                "language": language,
-                "model": f"whisper-{WHISPER_MODEL_SIZE}",
-            }
-        }
+    }
 
 
 def generate_bgm(user_input: dict[str, Any]) -> dict[str, Any]:
     """
-    生成背景音樂 (BGM API)
+    生成背景音樂 (本地 MusicGen 模型)
     
     Input:
     {
@@ -446,20 +448,9 @@ def generate_bgm(user_input: dict[str, Any]) -> dict[str, Any]:
     
     print(f"[{datetime.now(timezone.utc).isoformat()}] Generating BGM: {mood} {genre} ({duration}s)")
     
-    try:
-        print(f"  Submitting to BGM API: {BGM_API_URL}")
-        task_id = submit_bgm_generation(mood, genre, duration, tempo)
-        print(f"  Task ID: {task_id}")
-        print("  Waiting for BGM generation...")
-        history = wait_bgm_result(task_id)
-        print(f"  Generation complete")
-        
-        audio_bytes = download_bgm_audio(task_id)
-        print(f"  Downloaded audio: {len(audio_bytes)} bytes")
-    except Exception as e:
-        print(f"  BGM API error: {e}")
-        print("  Falling back to Mock generation...")
-        audio_bytes = b"RIFF" + b"\x00" * 10000
+    # 使用本地 MusicGen 模型
+    audio_bytes = generate_with_musicgen(mood, genre, duration, tempo)
+    print(f"  Generated audio: {len(audio_bytes)} bytes")
     
     object_name = f"audio/bgm/{mood}_{genre}_{int(time.time())}.{AUDIO_FORMAT}"
     audio_url = upload_to_minio(audio_bytes, object_name)
